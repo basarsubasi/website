@@ -10,7 +10,7 @@ type quantHeader struct {
 }
 
 func (h *quantHeader) parse(d *boolDec) {
-	h.baseQ = int(d.getBits(7))
+	h.baseQ = int(d.Literal(7))
 	h.y1DC = d.flagged(4)
 	h.y2DC = d.flagged(4)
 	h.y2AC = d.flagged(4)
@@ -62,11 +62,7 @@ func (d *Decoder) deriveQuant() {
 		m.y1[1] = uint16(acTable[clampQ(base, 127)])
 
 		m.y2[0] = uint16(dcTable[clampQ(base+q.y2DC, 127)]) * 2
-		m.y2[1] = uint16(int(acTable[clampQ(base+q.y2AC, 127)]) * 101581 >> 16)
-
-		if m.y2[1] < 8 {
-			m.y2[1] = 8
-		}
+		m.y2[1] = max(uint16(int(acTable[clampQ(base+q.y2AC, 127)])*101581>>16), 8)
 
 		m.uv[0] = uint16(dcTable[clampQ(base+q.uvDC, 117)])
 		m.uv[1] = uint16(acTable[clampQ(base+q.uvAC, 127)])

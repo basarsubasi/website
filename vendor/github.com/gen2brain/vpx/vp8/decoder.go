@@ -102,8 +102,8 @@ type Decoder struct {
 	// [runtime.GOMAXPROCS], one is serial.
 	Threads int
 
-	frames    [numFrameBuffers]frameBuffer
-	refCnt    [numFrameBuffers]int
+	frames    []frameBuffer
+	refCnt    []int
 	lastIdx   int
 	goldenIdx int
 	altIdx    int
@@ -132,6 +132,11 @@ type Decoder struct {
 	intraT     []uint8
 	intraL     [4]uint8
 	topSamples []topSample
+
+	waitRefs  bool
+	prevParse *progress
+	parsed    *progress
+	extended  int
 
 	pipe  *pipeline
 	yuv   [yuvSize]uint8
@@ -197,11 +202,11 @@ func (d *Decoder) parseHeader(data []byte) error {
 		return ErrInvalid
 	}
 
-	d.br.init(b[:h.PartSize])
+	d.br.Init(b[:h.PartSize])
 
 	if h.KeyFrame {
-		d.colorSpace = int(d.br.getBits(1))
-		d.clampType = int(d.br.getBits(1))
+		d.colorSpace = int(d.br.Literal(1))
+		d.clampType = int(d.br.Literal(1))
 
 		d.seg = segmentHeader{}
 		d.filter = filterHeader{}
@@ -214,7 +219,7 @@ func (d *Decoder) parseHeader(data []byte) error {
 	d.seg.parse(&d.br, &d.proba)
 	d.filter.parse(&d.br)
 
-	if d.br.eof {
+	if d.br.Overrun() {
 		return ErrInvalid
 	}
 
@@ -231,28 +236,28 @@ func (d *Decoder) parseHeader(data []byte) error {
 	d.copyAlt = 0
 
 	if !h.KeyFrame {
-		d.refreshGolden = d.br.getFlag()
-		d.refreshAlt = d.br.getFlag()
+		d.refreshGolden = d.br.Flag()
+		d.refreshAlt = d.br.Flag()
 
 		if !d.refreshGolden {
-			d.copyGolden = int(d.br.getBits(2))
+			d.copyGolden = int(d.br.Literal(2))
 		}
 
 		if !d.refreshAlt {
-			d.copyAlt = int(d.br.getBits(2))
+			d.copyAlt = int(d.br.Literal(2))
 		}
 
-		d.signBias[refGolden] = d.br.getFlag()
-		d.signBias[refAltRef] = d.br.getFlag()
+		d.signBias[refGolden] = d.br.Flag()
+		d.signBias[refAltRef] = d.br.Flag()
 	}
 
-	d.refreshProbs = d.br.getFlag()
+	d.refreshProbs = d.br.Flag()
 
 	if !d.refreshProbs {
 		d.saved = d.saveEntropy()
 	}
 
-	d.refreshLast = h.KeyFrame || d.br.getFlag()
+	d.refreshLast = h.KeyFrame || d.br.Flag()
 
 	d.parseProba()
 
@@ -260,7 +265,7 @@ func (d *Decoder) parseHeader(data []byte) error {
 		d.parseInterProba()
 	}
 
-	if d.br.eof {
+	if d.br.Overrun() {
 		return ErrInvalid
 	}
 
@@ -270,19 +275,19 @@ func (d *Decoder) parseHeader(data []byte) error {
 }
 
 func (d *Decoder) parseInterProba() {
-	d.probIntra = uint8(d.br.getBits(8))
-	d.probLast = uint8(d.br.getBits(8))
-	d.probGF = uint8(d.br.getBits(8))
+	d.probIntra = uint8(d.br.Literal(8))
+	d.probLast = uint8(d.br.Literal(8))
+	d.probGF = uint8(d.br.Literal(8))
 
-	if d.br.getFlag() {
+	if d.br.Flag() {
 		for i := range d.yProbs {
-			d.yProbs[i] = uint8(d.br.getBits(8))
+			d.yProbs[i] = uint8(d.br.Literal(8))
 		}
 	}
 
-	if d.br.getFlag() {
+	if d.br.Flag() {
 		for i := range d.uvProbs {
-			d.uvProbs[i] = uint8(d.br.getBits(8))
+			d.uvProbs[i] = uint8(d.br.Literal(8))
 		}
 	}
 
@@ -290,7 +295,7 @@ func (d *Decoder) parseInterProba() {
 }
 
 func (d *Decoder) parsePartitions(b []byte) error {
-	d.numParts = 1 << d.br.getBits(2)
+	d.numParts = 1 << d.br.Literal(2)
 	last := d.numParts - 1
 
 	if len(b) < 3*last {
@@ -300,12 +305,9 @@ func (d *Decoder) parsePartitions(b []byte) error {
 	sizes, rest := b[:3*last], b[3*last:]
 
 	for p := range last {
-		n := int(sizes[3*p]) | int(sizes[3*p+1])<<8 | int(sizes[3*p+2])<<16
-		if n > len(rest) {
-			n = len(rest)
-		}
+		n := min(int(sizes[3*p])|int(sizes[3*p+1])<<8|int(sizes[3*p+2])<<16, len(rest))
 
-		d.parts[p].init(rest[:n])
+		d.parts[p].Init(rest[:n])
 		rest = rest[n:]
 	}
 
@@ -313,7 +315,7 @@ func (d *Decoder) parsePartitions(b []byte) error {
 		return ErrInvalid
 	}
 
-	d.parts[last].init(rest)
+	d.parts[last].Init(rest)
 
 	return nil
 }
@@ -323,8 +325,8 @@ func (d *Decoder) parseProba() {
 		for b := range numBands {
 			for c := range numCtx {
 				for p := range numProbas {
-					if d.br.getBit(coeffUpdateProbs[t][b][c][p]) != 0 {
-						d.proba.bands[t][b][c][p] = uint8(d.br.getBits(8))
+					if d.br.Bit(coeffUpdateProbs[t][b][c][p]) != 0 {
+						d.proba.bands[t][b][c][p] = uint8(d.br.Literal(8))
 					}
 				}
 			}
@@ -335,8 +337,8 @@ func (d *Decoder) parseProba() {
 		}
 	}
 
-	d.useSkipProb = d.br.getFlag()
+	d.useSkipProb = d.br.Flag()
 	if d.useSkipProb {
-		d.skipProb = uint8(d.br.getBits(8))
+		d.skipProb = uint8(d.br.Literal(8))
 	}
 }
